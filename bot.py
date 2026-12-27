@@ -25,8 +25,10 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP, InvalidOperation
 
 API = os.environ.get("CT_API_URL", "https://api.predicted.gg").rstrip("/")
 HL = "https://api.hyperliquid.xyz/info"
@@ -44,6 +46,65 @@ LOCK_FULL = 0.05
 MIN_HOLD_SEC = 3600
 MAX_ORDERS_PER_DAY = 24
 DEADLINE_DEFAULT = "2027-01-02T23:48:00Z"
+# Conservative fallbacks if the instrument lookup fails. SOL-PERP trades
+# in 0.01 steps (a fixed 4-decimal qty like 134.3003 is rejected 400),
+# BTC/ETH in 0.0001 steps. Live values from /v1/instruments win.
+DEFAULT_RULES = {
+    "SOL": {"qty_increment": "0.01", "min_qty": "0.01",
+            "price_increment": "0.0001"},
+    "BTC": {"qty_increment": "0.0001", "min_qty": "0.0001",
+            "price_increment": "0.0001"},
+    "ETH": {"qty_increment": "0.0001", "min_qty": "0.0001",
+            "price_increment": "0.0001"},
+}
+FALLBACK_RULE = {"qty_increment": "0.01", "min_qty": "0.01",
+                 "price_increment": "0.0001"}
+
+
+def _dec(v, default=None):
+    try:
+        d = Decimal(str(v))
+        return d if d > 0 else default
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def floor_to_increment(qty, increment):
+    """Largest multiple of increment not exceeding qty (Decimal)."""
+    inc = _dec(increment)
+    q = _dec(qty)
+    if inc is None or q is None:
+        return None
+    steps = (q / inc).to_integral_value(rounding=ROUND_FLOOR)
+    return steps * inc
+
+
+def fmt_decimal(value, increment):
+    """Exact string for value, keeping the increment's decimal places
+    (134.30 for a 0.01 step, not a float artefact like 134.30000001)."""
+    inc = _dec(increment)
+    if inc is None:
+        return format(value.normalize(), "f")
+    places = max(0, -inc.as_tuple().exponent)
+    return f"{value:.{places}f}"
+
+
+def round_price(price, increment):
+    """Round a limit price to price_increment and Hyperliquid's
+    five-significant-figure rule for perps."""
+    inc = _dec(increment)
+    p = _dec(price)
+    if p is None:
+        return None
+    # Five significant figures imply a decimal quantum from the leading
+    # digit. Round ONCE to whichever is coarser, that quantum or the
+    # price increment: rounding to the increment first and then to five
+    # figures double-rounds (59.123456 -> 59.1235 -> 59.124, wrong).
+    sig_quantum = Decimal(1).scaleb(p.adjusted() - 4)
+    if inc is None or sig_quantum >= inc:
+        return p.quantize(sig_quantum, rounding=ROUND_HALF_UP)
+    steps = (p / inc).to_integral_value(rounding=ROUND_HALF_UP)
+    return steps * inc
 
 
 def log(msg):
@@ -87,7 +148,8 @@ class Client:
                     return e.code, (json.loads(raw) if raw else {})
                 except Exception:
                     return e.code, {}
-            except (http.client.IncompleteRead, urllib.error.URLError,
+            except (http.client.IncompleteRead,
+                    http.client.RemoteDisconnected, urllib.error.URLError,
                     TimeoutError, ConnectionError, OSError) as e:
                 log(f"http retry {method} {url} {type(e).__name__}")
                 time.sleep(min(2 ** attempt * 2, 20))
@@ -136,6 +198,7 @@ class Bot:
         self.state_path = os.path.join(self.state_dir, "bot-state.json")
         self.state = self.load_state()
         self.lock_fd = None
+        self.instrument_cache = {}
 
     def load_state(self):
         base = {"order_counter": 0, "positions_meta": {}, "halted": False,
@@ -247,24 +310,84 @@ class Bot:
         return out
 
     # ---- orders ------------------------------------------------------
-    def fmt_qty(self, qty):
+    def instrument(self, symbol, refresh=False):
+        """Trading rules for symbol, cached; conservative defaults if
+        the lookup fails so an order is never sent unrounded."""
+        if not refresh and symbol in self.instrument_cache:
+            return self.instrument_cache[symbol]
+        coin = symbol.split("-")[0].upper()
+        rules = dict(DEFAULT_RULES.get(coin, FALLBACK_RULE))
+        quoted = urllib.parse.quote(symbol, safe="")
+        status, data = self.client.get(f"/v1/instruments/{quoted}")
+        if status == 200 and isinstance(data, dict):
+            row = data
+            for nest in ("instrument", "data", "item"):
+                if isinstance(data.get(nest), dict):
+                    row = data[nest]
+                    break
+            for field in ("qty_increment", "min_qty", "price_increment"):
+                if _dec(row.get(field)) is not None:
+                    rules[field] = str(row[field])
+            log(f"instrument {symbol} qty_increment={rules['qty_increment']}"
+                f" min_qty={rules['min_qty']}"
+                f" price_increment={rules['price_increment']}")
+        else:
+            log(f"instrument {symbol} lookup -> {status}; "
+                f"using defaults {rules}")
+        self.instrument_cache[symbol] = rules
+        return rules
+
+    def rounded_qty(self, symbol, qty, refresh=False):
+        """(qty string, Decimal qty, rules) floored to qty_increment,
+        or (None, None, rules) when below min_qty."""
+        rules = self.instrument(symbol, refresh=refresh)
+        floored = floor_to_increment(abs(qty), rules["qty_increment"])
+        min_qty = _dec(rules["min_qty"], Decimal(0))
+        if floored is None or floored <= 0 or floored < min_qty:
+            return None, None, rules
+        return fmt_decimal(floored, rules["qty_increment"]), floored, rules
+
+    def fmt_qty(self, qty, symbol=None):
+        if symbol is not None:
+            text, _, _ = self.rounded_qty(symbol, qty)
+            return text
         q = abs(qty)
         if q >= 1:
             return f"{q:.4f}".rstrip("0").rstrip(".")
         return f"{q:.6f}".rstrip("0").rstrip(".")
 
-    def place(self, symbol, side, qty):
-        """qty signed target delta in units; side buy/sell."""
+    def place(self, symbol, side, qty, limit_price=None):
+        """qty target delta in units (positive); side buy/sell.
+
+        Qty is floored to the instrument's qty_increment before sending
+        (SOL-PERP steps are 0.01; an unrounded 134.3003 earns a 400).
+        A limit price, if ever used, is rounded to price_increment and
+        Hyperliquid's five-significant-figure rule.
+        """
         if qty <= 0:
             return False
         if self.state["orders_today"] >= MAX_ORDERS_PER_DAY and not self.dry:
             log("daily order cap reached")
             return False
+        qty_text, qty_dec, rules = self.rounded_qty(symbol, qty)
+        if qty_text is None:
+            log(f"order skipped {side} {symbol} qty={qty} below "
+                f"min_qty={rules['min_qty']} "
+                f"(qty_increment={rules['qty_increment']})")
+            return False
         self.state["order_counter"] += 1
         n = self.state["order_counter"]
         payload = {"symbol": symbol, "asset_class": "crypto", "side": side,
-                   "type": "market", "qty": self.fmt_qty(qty),
+                   "type": "market", "qty": qty_text,
                    "client_order_id": f"mf1.{self.commit8}.{n}"}
+        if limit_price is not None:
+            price = round_price(limit_price, rules["price_increment"])
+            if price is None:
+                log(f"order skipped {side} {symbol}: bad limit price")
+                return False
+            payload["type"] = "limit"
+            payload["limit_price"] = fmt_decimal(
+                price, rules["price_increment"])
         self.save_state()
         if self.dry:
             log(f"DRY order {payload}")
@@ -272,18 +395,45 @@ class Bot:
         status, resp = self.client.call("POST", API + "/v1/orders", payload)
         ok = status is not None and 200 <= status < 300
         log(f"order {payload['client_order_id']} {side} {symbol} "
-            f"qty={payload['qty']} -> {status} ok={ok}")
+            f"qty={payload['qty']} -> {status} ok={ok} resp={resp}")
         if not ok and status in (400, 422):
-            # shrink once and retry; never blind-fire repeatedly
-            payload["qty"] = self.fmt_qty(qty / 2)
-            self.state["order_counter"] += 1
-            payload["client_order_id"] = \
-                f"mf1.{self.commit8}.{self.state['order_counter']}"
-            self.save_state()
-            status, resp = self.client.call("POST", API + "/v1/orders",
-                                            payload)
-            ok = status is not None and 200 <= status < 300
-            log(f"order retry {payload['client_order_id']} -> {status}")
+            # Re-fetch the rules (cache may be stale), re-round the
+            # original qty to the fresh increment, retry exactly once.
+            # Never blind-shrink: halving an unrounded qty stays invalid.
+            retry_text, retry_dec, rules = self.rounded_qty(
+                symbol, qty, refresh=True)
+            if retry_text is not None and retry_dec == qty_dec:
+                # Same rounded qty was just rejected; step down a single
+                # increment in case the rejection was size-related.
+                inc = _dec(rules["qty_increment"])
+                stepped = retry_dec - inc if inc else None
+                if stepped is not None and \
+                        stepped >= _dec(rules["min_qty"], Decimal(0)):
+                    retry_text = fmt_decimal(stepped,
+                                             rules["qty_increment"])
+                    retry_dec = stepped
+                else:
+                    retry_text = None
+            if retry_text is not None:
+                payload["qty"] = retry_text
+                if limit_price is not None:
+                    price = round_price(limit_price,
+                                        rules["price_increment"])
+                    payload["limit_price"] = fmt_decimal(
+                        price, rules["price_increment"])
+                self.state["order_counter"] += 1
+                payload["client_order_id"] = \
+                    f"mf1.{self.commit8}.{self.state['order_counter']}"
+                self.save_state()
+                status, resp = self.client.call("POST", API + "/v1/orders",
+                                                payload)
+                ok = status is not None and 200 <= status < 300
+                log(f"order retry {payload['client_order_id']} {side} "
+                    f"{symbol} qty={payload['qty']} -> {status} "
+                    f"ok={ok} resp={resp}")
+            else:
+                log(f"order retry skipped {side} {symbol}: re-rounded "
+                    f"qty below min_qty={rules['min_qty']}")
         if ok:
             self.state["orders_today"] += 1
             self.state["fills_estimate"] += 1
