@@ -15,6 +15,10 @@ Strategy sketch (MPPM gamma=10 punishes variance, so stay small):
 
 Env: CT_API_KEY, COMMIT8 (8 hex), BOT_STATE_DIR, DRY_RUN=1,
      DEADLINE_ISO (default 2027-01-02T23:48:00Z), TICK_SECONDS.
+
+Every order payload carries time_in_force="gtc": perps trade 24/7, and
+the API rejects an omitted/empty value ("time_in_force \\"\\" is not day
+or gtc", seen live on the first round-2 order) instead of defaulting.
 """
 import fcntl
 import http.client
@@ -59,6 +63,12 @@ DEFAULT_RULES = {
 }
 FALLBACK_RULE = {"qty_increment": "0.01", "min_qty": "0.01",
                  "price_increment": "0.0001"}
+# OrderRequest required fields (openapi): client_order_id, symbol,
+# asset_class, side, type, time_in_force. qty travels as a string;
+# limit_price only on limit orders. Perps are 24/7, so gtc, not day.
+TIME_IN_FORCE = "gtc"
+ORDER_REQUIRED_FIELDS = ("client_order_id", "symbol", "asset_class",
+                         "side", "type", "time_in_force", "qty")
 
 
 def _dec(v, default=None):
@@ -109,6 +119,33 @@ def round_price(price, increment):
 
 def log(msg):
     print(datetime.now(timezone.utc).isoformat(), msg, flush=True)
+
+
+def order_payload_problem(payload):
+    """None if payload matches OrderRequest, else a short reason.
+
+    Checked right before sending (and again on the retry path, which
+    mutates the payload): a missing/empty time_in_force or any other
+    required field must stop the order locally with a clear log line
+    instead of earning a 400 from the API.
+    """
+    for field in ORDER_REQUIRED_FIELDS:
+        value = payload.get(field)
+        if value is None or (isinstance(value, str) and not value):
+            return f"missing/empty {field}"
+    if payload["time_in_force"] not in ("day", "gtc"):
+        return f"time_in_force {payload['time_in_force']!r} not day/gtc"
+    if payload["side"] not in ("buy", "sell"):
+        return f"side {payload['side']!r} not buy/sell"
+    if payload["type"] not in ("market", "limit"):
+        return f"type {payload['type']!r} not market/limit"
+    if not isinstance(payload["qty"], str):
+        return "qty must be a string"
+    if payload["type"] == "limit" and not payload.get("limit_price"):
+        return "limit order without limit_price"
+    if payload["type"] == "market" and "limit_price" in payload:
+        return "market order carries limit_price"
+    return None
 
 
 def parse_iso(s):
@@ -377,8 +414,11 @@ class Bot:
             return False
         self.state["order_counter"] += 1
         n = self.state["order_counter"]
+        # time_in_force is required and has no server default: omitting
+        # it sends "" and the API 400s. Market orders carry it too.
         payload = {"symbol": symbol, "asset_class": "crypto", "side": side,
                    "type": "market", "qty": qty_text,
+                   "time_in_force": TIME_IN_FORCE,
                    "client_order_id": f"mf1.{self.commit8}.{n}"}
         if limit_price is not None:
             price = round_price(limit_price, rules["price_increment"])
@@ -388,6 +428,11 @@ class Bot:
             payload["type"] = "limit"
             payload["limit_price"] = fmt_decimal(
                 price, rules["price_increment"])
+        problem = order_payload_problem(payload)
+        if problem:
+            log(f"order skipped {side} {symbol}: invalid payload "
+                f"({problem}) {payload}")
+            return False
         self.save_state()
         if self.dry:
             log(f"DRY order {payload}")
@@ -395,7 +440,8 @@ class Bot:
         status, resp = self.client.call("POST", API + "/v1/orders", payload)
         ok = status is not None and 200 <= status < 300
         log(f"order {payload['client_order_id']} {side} {symbol} "
-            f"qty={payload['qty']} -> {status} ok={ok} resp={resp}")
+            f"qty={payload['qty']} tif={payload['time_in_force']} "
+            f"-> {status} ok={ok} resp={resp}")
         if not ok and status in (400, 422):
             # Re-fetch the rules (cache may be stale), re-round the
             # original qty to the fresh increment, retry exactly once.
@@ -424,6 +470,15 @@ class Bot:
                 self.state["order_counter"] += 1
                 payload["client_order_id"] = \
                     f"mf1.{self.commit8}.{self.state['order_counter']}"
+                # The retry mutates qty/client_order_id in place; pin
+                # time_in_force again and re-validate the whole payload
+                # so a mutation can never drop a required field.
+                payload["time_in_force"] = TIME_IN_FORCE
+                problem = order_payload_problem(payload)
+                if problem:
+                    log(f"order retry skipped {side} {symbol}: invalid "
+                        f"payload ({problem}) {payload}")
+                    return False
                 self.save_state()
                 status, resp = self.client.call("POST", API + "/v1/orders",
                                                 payload)
