@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+agent.json
+*-agent.json
+bot-state.json
+heartbeat.json
+bot.lock
+*.key
+*.pem
+.env
+state/
+*.log
+nohup.out
